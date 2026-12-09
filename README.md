@@ -69,7 +69,7 @@ downloaded by the workflow from the public releases of
 [llama.cpp](https://github.com/ggml-org/llama.cpp/releases),
 [kiwix-tools](https://download.kiwix.org/release/kiwix-tools/) and
 [Kiwix ZIM](https://download.kiwix.org/zim/), plus the model from
-[Hugging Face](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF).
+[Hugging Face](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF).
 
 ## Why this repository is public
 
