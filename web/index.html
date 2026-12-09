@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>facts. - offline assistant</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #14161a; color: #e7e9ee;
+    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    display: flex; flex-direction: column; min-height: 100vh;
+  }
+  header {
+    padding: 14px 20px; border-bottom: 1px solid #262a31;
+    display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
+  header span { color: #8b93a3; font-size: 13px; }
+  main { flex: 1; width: 100%; max-width: 760px; margin: 0 auto; padding: 22px 18px 8px; }
+  .msg { margin-bottom: 22px; }
+  .who { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #8b93a3; margin-bottom: 6px; }
+  .you .body { background: #232830; border-radius: 10px; padding: 10px 14px; display: inline-block; }
+  .bot .body { white-space: pre-wrap; }
+  .calls { margin-top: 8px; font-size: 12.5px; color: #7f8798; }
+  .calls b { color: #a9b2c3; font-weight: 600; }
+  .sources { margin-top: 10px; border-left: 2px solid #3a4150; padding-left: 12px; }
+  .sources .label { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #8b93a3; }
+  .sources a { color: #7fb0ff; text-decoration: none; display: block; margin-top: 3px; }
+  .sources a:hover { text-decoration: underline; }
+  footer { border-top: 1px solid #262a31; padding: 12px 18px 20px; }
+  form { max-width: 760px; margin: 0 auto; display: flex; gap: 10px; }
+  textarea {
+    flex: 1; resize: none; min-height: 48px; max-height: 160px; padding: 12px 14px;
+    background: #1c2027; color: #e7e9ee; border: 1px solid #333944; border-radius: 10px;
+    font: inherit;
+  }
+  textarea:focus { outline: none; border-color: #4d5c78; }
+  button {
+    padding: 0 20px; border-radius: 10px; border: 1px solid #3d6fd0;
+    background: #2f5fbf; color: #fff; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  .hint { max-width: 760px; margin: 8px auto 0; color: #6f7789; }
+  .status { max-width: 760px; margin: 8px auto 0; color: #6f7789; font-size: 12.5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>facts.</h1>
+  <span>Answers come from the Wikipedia copy on this drive. Nothing leaves this computer.</span>
+</header>
+
+<main id="log"></main>
+
+<footer>
+  <form id="form">
+    <textarea id="q" rows="1" placeholder="Ask a question. Enter sends, Shift+Enter adds a line." autofocus></textarea>
+    <button id="send" type="submit">Ask</button>
+  </form>
+  <div class="status" id="status">Ready.</div>
+</footer>
+
+<script>
+const log = document.getElementById('log');
+const form = document.getElementById('form');
+const box = document.getElementById('q');
+const send = document.getElementById('send');
+const status = document.getElementById('status');
+const session = Math.random().toString(36).slice(2) + Date.now().toString(36);
+let lastSources = [];
+let history = [];
+
+function add(who, text) {
+  const d = document.createElement('div');
+  d.className = 'msg ' + who;
+  const w = document.createElement('div');
+  w.className = 'who';
+  w.textContent = who === 'you' ? 'You' : 'facts.';
+  const b = document.createElement('div');
+  b.className = 'body';
+  b.textContent = text;
+  d.appendChild(w); d.appendChild(b);
+  log.appendChild(d);
+  window.scrollTo(0, document.body.scrollHeight);
+  return d;
+}
+
+function addSources(parent, sources, note) {
+  if (!sources || !sources.length) return;
+  const box = document.createElement('div');
+  box.className = 'sources';
+  const label = document.createElement('div');
+  label.className = 'label';
+  label.textContent = note || 'Source article';
+  box.appendChild(label);
+  for (const s of sources) {
+    const a = document.createElement('a');
+    a.href = s.url; a.target = '_blank'; a.rel = 'noopener';
+    a.textContent = s.title || 'article';
+    box.appendChild(a);
+  }
+  parent.appendChild(box);
+}
+
+function addCalls(parent, calls) {
+  const d = document.createElement('div');
+  d.className = 'calls';
+  if (calls && calls.length) {
+    d.innerHTML = '<b>tool call' + (calls.length > 1 ? 's' : '') + ':</b> ' +
+      calls.map(c => c.tool + '("' + c.query + '") -> ' + c.hits + ' article' + (c.hits === 1 ? '' : 's') + (c.automatic ? ' (lookup done by the server)' : '')).join(', ');
+  } else {
+    d.innerHTML = '<b>tool calls:</b> none - answered from this conversation';
+  }
+  parent.appendChild(d);
+}
+
+async function ask(text) {
+  send.disabled = true;
+  status.textContent = 'Thinking. The first answer is slow while the model loads.';
+  const pending = add('bot', '...');
+  try {
+    const r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session, message: text, history })
+    });
+    const data = await r.json();
+    if (data.error) throw new Error(data.error);
+    pending.remove();
+    const node = add('bot', data.answer);
+    addCalls(node, data.tool_calls);
+    if (data.sources && data.sources.length) {
+      lastSources = data.sources;
+      addSources(node, data.sources);
+    } else if (lastSources.length) {
+      addSources(node, lastSources, 'Source article (from earlier in this conversation)');
+    }
+    history.push({ question: text, answer: data.answer });
+    status.textContent = 'Ready.';
+  } catch (e) {
+    pending.remove();
+    add('bot', 'Error: ' + e.message);
+    status.textContent = 'Error.';
+  } finally {
+    send.disabled = false;
+    box.focus();
+  }
+}
+
+form.addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const text = box.value.trim();
+  if (!text) return;
+  add('you', text);
+  box.value = '';
+  ask(text);
+});
+
+box.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && !ev.shiftKey) {
+    ev.preventDefault();
+    form.requestSubmit();
+  }
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,146 @@
+name: platforms
+
+# Proves the macOS and Linux launchers really start the app.
+# Windows is not tested here: it already runs on the real stick.
+# Each job uses a small model and one small ZIM, so a run needs about 1 GB,
+# not the 4.68 GB model and six ZIM files of the product.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  launcher:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            launcher: start.sh
+            kiwix: kiwix-tools_linux-x86_64-3.8.2.tar.gz
+            llama: llama-b13065-bin-ubuntu-x64.tar.gz
+            gpu_layers: "0"
+          - os: macos-13          # Intel Mac
+            platform: macos-x64
+            launcher: start.command
+            kiwix: kiwix-tools_macos-x86_64-3.8.2.tar.gz
+            llama: llama-b13065-bin-macos-x64.tar.gz
+            gpu_layers: "99"
+          - os: macos-14          # Apple silicon
+            platform: macos-arm64
+            launcher: start.command
+            kiwix: kiwix-tools_macos-arm64-3.8.2.tar.gz
+            llama: llama-b13065-bin-macos-arm64.tar.gz
+            gpu_layers: "99"
+    env:
+      ZIM_NAME: wikivoyage_en_all_nopic_2026-09.zim
+      MODEL_NAME: qwen2.5-0.5b-instruct-q4_k_m.gguf
+      QUESTION: "What is the capital of Japan?"
+      PORT: "8231"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Show the runner
+        run: |
+          uname -a
+          python3 --version
+          sw_vers || true
+
+      - name: Put the engine and the reader where the launcher expects them
+        run: |
+          set -euo pipefail
+          PLAT="${{ matrix.platform }}"
+          mkdir -p "bin/$PLAT" models wiki/zim
+
+          echo "kiwix-serve: ${{ matrix.kiwix }}"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/kiwix.tar.gz \
+            "https://download.kiwix.org/release/kiwix-tools/${{ matrix.kiwix }}"
+          tar xzf /tmp/kiwix.tar.gz -C "bin/$PLAT" --strip-components=1
+
+          echo "llama.cpp: ${{ matrix.llama }}"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/llama.tar.gz \
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13065/${{ matrix.llama }}"
+          tar xzf /tmp/llama.tar.gz -C "bin/$PLAT" --strip-components=1
+
+          chmod +x "bin/$PLAT/kiwix-serve" "bin/$PLAT/llama-server"
+          "bin/$PLAT/kiwix-serve" --version
+          "bin/$PLAT/llama-server" --version
+
+          echo "test model (about 470 MB, only for this test)"
+          curl -fL --retry 3 --retry-delay 5 -o "models/$MODEL_NAME" \
+            "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/$MODEL_NAME"
+
+          echo "test ZIM (about 260 MB)"
+          curl -fL --retry 3 --retry-delay 5 -o "wiki/zim/$ZIM_NAME" \
+            "https://download.kiwix.org/zim/wikivoyage/$ZIM_NAME"
+
+          ls -l "bin/$PLAT" models "wiki/zim"
+
+      # Step 1: the launcher itself, in --probe mode.
+      - name: Launcher --probe
+        run: |
+          set -o pipefail
+          bash "${{ matrix.launcher }}" --probe | tee probe.json
+          python3 tests/ci_platform_test.py probe probe.json \
+            --platform "${{ matrix.platform }}" \
+            --expect-zim "$ZIM_NAME"
+
+      # Step 2: a real start, exactly as a user gets it.
+      - name: Start the launcher and wait for the health endpoint
+        run: |
+          set -o pipefail
+          nohup bash "${{ matrix.launcher }}" --no-browser \
+            --port "$PORT" --gpu-layers "${{ matrix.gpu_layers }}" \
+            > launcher.log 2>&1 &
+          echo $! > launcher.pid
+          sleep 2
+          python3 tests/ci_platform_test.py wait \
+            --url "http://127.0.0.1:$PORT" --log launcher.log \
+            --pid-file launcher.pid --seconds 420
+
+      - name: The chat page is served
+        run: |
+          set -o pipefail
+          curl -fsS "http://127.0.0.1:$PORT/" | grep -q "facts." \
+            && echo "PASS chat page: web/index.html is served"
+          curl -fsS "http://127.0.0.1:$PORT/api/health"
+
+      # Step 3: one real question against the API.
+      - name: One real question, answer and source required
+        run: |
+          set -o pipefail
+          python3 tests/ci_platform_test.py ask \
+            --url "http://127.0.0.1:$PORT" \
+            --question "$QUESTION" \
+            --must-contain japan \
+            --must-contain tokyo \
+            --log launcher.log
+
+      # Step 4: a polite stop must take kiwix-serve and llama-server with it.
+      - name: Stop it cleanly
+        run: |
+          set -o pipefail
+          python3 tests/ci_platform_test.py stop \
+            --port "$PORT" --pid-file launcher.pid
+          echo "--- last lines of launcher.log"
+          tail -n 25 launcher.log
+
+      - name: Launcher log
+        if: always()
+        run: |
+          echo "=== launcher.log ==="
+          cat launcher.log 2>/dev/null || echo "(no launcher.log)"
