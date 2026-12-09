@@ -364,33 +364,52 @@ class Stack:
         return [os.path.splitext(os.path.basename(z))[0] for z in self.zims()]
 
     @staticmethod
+    def book_of(link):
+        """Book id of a kiwix link: /content/<book>/<page> -> <book>.
+
+        kiwix does not always use the ZIM file name as the book id: a file
+        called wikivoyage_en_all_nopic_2026-09.zim is served from /content/wv/.
+        The id that kiwix itself returned is the only safe one.
+        """
+        return link.split("/content/", 1)[-1].split("/", 1)[0]
+
+    @staticmethod
     def content_words(query):
         return [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]+", query or "")
                 if w.lower() not in STOPWORDS and len(w) > 2]
 
     def _direct(self, word, tried):
-        """Try <book>/<Word> in each book. Return the fullest copy found."""
+        """Return the article whose title is exactly this word.
+
+        The book id is asked of kiwix itself (see book_of), because the file
+        name and the book id differ on some packs; a path built from the file
+        name answers 404 and the drive looks empty. No article is better than
+        a search page shown as an article, so the title must match.
+        """
         title = word[:1].upper() + word[1:]
-        link_word = urllib.parse.quote(title.replace(" ", "_"))
-        best = None
-        for book in self.books():
-            link = "/content/%s/%s" % (book, link_word)
-            if link in tried:
+        want = re.sub(r"\s+", " ", title.strip()).lower()
+        for it in self._parse_items(self._search_xml(title, 5)):
+            if re.sub(r"\s+", " ", it["title"].strip()).lower() != want:
                 continue
-            tried.add(link)
-            art = self.article(link, title)
-            if art and (best is None or len(art["text"]) > len(best["text"])):
-                best = art
-        return best
+            art = self.article(it["link"], it["title"])
+            if art:
+                return art
+        return None
 
     # -- article choice ---------------------------------------------------- #
     def _fetch_copies(self, link, title):
-        """Read every Wikipedia copy of one article. Keep the fullest text."""
+        """Read every Wikipedia copy of one article. Keep the fullest text.
+
+        The quote and travel packs are not sources while a Wikipedia pack is on
+        the drive. A drive that holds one pack only (Wikivoyage, Stack
+        Exchange) answers from that pack, instead of finding nothing at all.
+        """
         rest = link.split("/content/", 1)[-1].split("/", 1)[-1]
+        books = [b for b in self.books() if "wikipedia_en" in b]
+        if not books:
+            books = [self.book_of(link)]
         best = None
-        for book in self.books():
-            if "wikipedia_en" not in book:
-                continue        # the quote and travel packs are not sources here
+        for book in books:
             art = self.article("/content/%s/%s" % (book, rest), title)
             if art and (best is None or len(art["text"]) > len(best["text"])):
                 best = art
@@ -616,15 +635,25 @@ class Brain:
                 block = evidence(found)
                 kept = tool_result_text(message, evidence(found, first=HISTORY_ARTICLE_CHARS,
                                                           rest=600))
-                grounded = messages + [
-                    {"role": "assistant", "content": answer},
-                    {"role": "user", "content": tool_result_text(message, block,
-                                                                  again=True)},
+                # Ask again with the article text alone. Continuing the
+                # conversation made the model reply with only its SOURCE line,
+                # because it had already answered in the previous turn.
+                grounded = [
+                    {"role": "system", "content": RETRY_PROMPT},
+                    {"role": "user", "content":
+                        "Question: %s\n\nArticle: %s\nText: %s\n\n"
+                        "Answer in one or two sentences, from the Text only. "
+                        "Then a last line: SOURCE: %s"
+                        % (message, found[0]["title"],
+                           found[0]["text"][:RETRY_CHARS], found[0]["title"])},
                 ]
                 try:
                     retry = self._clean(self.complete(grounded))
-                    if retry.strip():
+                    if self._body(retry):
                         answer = retry
+                    else:
+                        print("[warn] the grounded retry had no answer text",
+                              flush=True)
                 except Exception as exc:
                     print("[warn] grounding retry failed: %s" % exc, flush=True)
 
@@ -644,12 +673,17 @@ class Brain:
                            last_found[0]["text"][:RETRY_CHARS],
                            last_found[0]["title"])},
                 ]))
-                if retry and "do not know" not in retry.lower():
+                if retry and self._body(retry) and "do not know" not in retry.lower():
                     answer = retry
                     print("[retry] answered from %r" % last_found[0]["title"],
                           flush=True)
             except Exception as exc:
                 print("[warn] answer retry failed: %s" % exc, flush=True)
+
+        # A reply that holds nothing but its SOURCE line must never turn the
+        # answer into an empty string: the page shows an empty bubble.
+        if not self._body(answer):
+            answer = NO_ANSWER
 
         source_titles = re.findall(r"^SOURCE:\s*(.+)$", answer, re.M | re.I)
         answer = re.sub(r"^SOURCE:\s*.+$", "", answer, flags=re.M | re.I)
@@ -676,6 +710,14 @@ class Brain:
             self.sessions[session_id] = history
 
         return {"answer": answer, "sources": sources, "tool_calls": tool_calls}
+
+    @staticmethod
+    def _body(text):
+        """The answer text with its SOURCE line(s) removed."""
+        out = re.sub(r"^SOURCE:\s*.+$", "", text or "", flags=re.M | re.I)
+        out = re.sub(r"(?i)\s*SOURCE:\s*[^\n]*$", "", out)
+        out = re.sub(r"^SOURCE:\s*.+$", "", out, flags=re.M | re.I)
+        return out.strip()
 
     @staticmethod
     def _clean(text):

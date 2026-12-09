@@ -29,13 +29,13 @@ jobs:
             kiwix: kiwix-tools_linux-x86_64-3.8.2.tar.gz
             llama: llama-b13065-bin-ubuntu-x64.tar.gz
             gpu_layers: "0"
-          - os: macos-13          # Intel Mac
+          - os: macos-15-intel    # Intel Mac (macos-13 is retired, Nov 2025)
             platform: macos-x64
             launcher: start.command
             kiwix: kiwix-tools_macos-x86_64-3.8.2.tar.gz
             llama: llama-b13065-bin-macos-x64.tar.gz
             gpu_layers: "99"
-          - os: macos-14          # Apple silicon
+          - os: macos-15          # Apple silicon (macos-14 is retired, Nov 2026)
             platform: macos-arm64
             launcher: start.command
             kiwix: kiwix-tools_macos-arm64-3.8.2.tar.gz
@@ -43,8 +43,8 @@ jobs:
             gpu_layers: "99"
     env:
       ZIM_NAME: wikivoyage_en_all_nopic_2026-09.zim
-      MODEL_NAME: qwen2.5-0.5b-instruct-q4_k_m.gguf
-      QUESTION: "What is the capital of Japan?"
+      MODEL_NAME: qwen2.5-1.5b-instruct-q4_k_m.gguf
+      QUESTION: "Where is Mount Fuji?"
       PORT: "8231"
 
     steps:
@@ -80,11 +80,11 @@ jobs:
           "bin/$PLAT/kiwix-serve" --version
           "bin/$PLAT/llama-server" --version
 
-          echo "test model (about 470 MB, only for this test)"
+          echo "test model (about 1.1 GB, only for this test)"
           curl -fL --retry 3 --retry-delay 5 -o "models/$MODEL_NAME" \
             "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/$MODEL_NAME"
 
-          echo "test ZIM (about 260 MB)"
+          echo "test ZIM (about 260 MB, Wikivoyage English)"
           curl -fL --retry 3 --retry-delay 5 -o "wiki/zim/$ZIM_NAME" \
             "https://download.kiwix.org/zim/wikivoyage/$ZIM_NAME"
 
@@ -126,12 +126,16 @@ jobs:
           python3 tests/ci_platform_test.py ask \
             --url "http://127.0.0.1:$PORT" \
             --question "$QUESTION" \
-            --must-contain japan \
-            --must-contain tokyo \
+            --must-contain fuji \
+            --any-contain 3776 \
+            --any-contain 3,776 \
+            --any-contain highest \
+            --any-contain honshu \
             --log launcher.log
 
       # Step 4: a polite stop must take kiwix-serve and llama-server with it.
       - name: Stop it cleanly
+        if: always()
         run: |
           set -o pipefail
           python3 tests/ci_platform_test.py stop \

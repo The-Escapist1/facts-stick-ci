@@ -175,6 +175,8 @@ def cmd_ask(args):
     for word in args.must_contain or []:
         if word.lower() not in low:
             problems.append("the answer does not mention %r" % word)
+    if args.any_contain and not any(w.lower() in low for w in args.any_contain):
+        problems.append("the answer mentions none of %s" % args.any_contain)
     if problems:
         return fail(problems)
     print("PASS answer: %d character(s) and %d source(s)" % (len(answer), len(sources)))
@@ -188,7 +190,9 @@ def cmd_stop(args):
     server_pids = [pid for pid, cmd in rows
                    if "server.py" in cmd and ("--port %s" % args.port) in cmd]
     if not server_pids:
-        problems.append("no server.py process is running on port %s" % args.port)
+        # An earlier step may have failed before the app came up. That is not a
+        # stop failure, but nothing may be left behind either.
+        print("no server.py process on port %s was found" % args.port)
     for pid in server_pids:
         print("SIGTERM to pid %d (the launcher's server.py)" % pid)
         try:
@@ -251,6 +255,7 @@ def main():
     p.add_argument("--url", required=True)
     p.add_argument("--question", required=True)
     p.add_argument("--must-contain", action="append", default=[])
+    p.add_argument("--any-contain", action="append", default=[])
     p.add_argument("--log", default="")
     p.add_argument("--timeout", type=int, default=900)
     p.set_defaults(func=cmd_ask)
