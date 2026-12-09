@@ -78,18 +78,14 @@ There is nothing private in it.
 
 ## Why this copy of `server.py` is not the stick's file, word for word
 
-Three defects that the run on a real Linux machine and on this desk showed. Each
+Two defects that the run on a real Linux machine and on this desk showed. Each
 fix is small and marked in the file with a comment:
 
-1. **Book name.** `Stack.books()` takes the ZIM file name, but kiwix gives a ZIM
-   its own name: `wikivoyage_en_all_nopic_2026-09.zim` is served from
-   `/content/wv/`. Every `/content/<name>/<page>` link built from the file name
-   answered 404, so the search found articles and then threw all of them away.
-2. **One pack only.** `_fetch_copies()` kept only books with `wikipedia_en` in
-   the name. On a drive with one pack (Wikivoyage, Stack Exchange) that is no
-   book at all, so every question was refused. It now falls back to the pack the
-   search hit came from.
-3. **Empty answer.** When the grounded retry returned only a `SOURCE:` line, the
+1. **One pack only.** `_fetch_copies()` kept only books with `wikipedia_en` in
+   the name. On a drive that holds one pack (Wikivoyage, Stack Exchange) that is
+   no book at all, so the search found articles and then threw all of them away,
+   and every question was refused. It now falls back to the drive's own books.
+2. **Empty answer.** When the grounded retry returned only a `SOURCE:` line, the
    cleanup removed it and the API answered with an empty string. The retry now
    asks for the article text alone, and an answer that would come out empty is
    replaced with "I do not know."

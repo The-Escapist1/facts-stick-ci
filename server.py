@@ -203,17 +203,43 @@ def tidy(raw, title=""):
     return re.sub(r"\s+", " ", body).strip()
 
 
-def evidence(found, first=FIRST_ARTICLE_CHARS, rest=OTHER_ARTICLE_CHARS):
+def best_window(text, asked, size=FIRST_ARTICLE_CHARS):
+    """The part of a long article that talks about the question.
+
+    A page can be 80,000 characters, and the first 4,000 may not hold the code
+    or the number that the question asks for. This takes the sentences with the
+    most question words instead.
+    """
+    if len(text) <= size or not asked:
+        return text[:size]
+    sents = re.split(r"(?<=[.!?])\s+", text)
+    best_start, best_hits = 0, -1
+    for i in range(len(sents)):
+        chunk, j = sents[i], i
+        while j + 1 < len(sents) and len(chunk) < size:
+            j += 1
+            chunk += " " + sents[j]
+        hits = len(asked & words(chunk[:size]))
+        if hits > best_hits:
+            best_start, best_hits = i, hits
+    return " ".join(sents[best_start:]).strip()[:size]
+
+
+def evidence(found, first=FIRST_ARTICLE_CHARS, rest=OTHER_ARTICLE_CHARS, asked=None):
     """Plain text of every article, best one first and with the longest body."""
     parts = []
     for i, art in enumerate(found, 1):
-        body = art["text"][:first] if i == 1 else art["text"][:rest]
+        body = art["text"][:first]
         parts.append("ARTICLE %d\nTitle: %s\nURL: %s\nText: %s"
                      % (i, art["title"], art["url"], body))
     return "\n\n".join(parts)
 
 
-def tool_result_text(query, block, again=False):
+def tool_result_text(query, block, again=False, definition=False):
+    if definition:
+        block += ("\n\nThis question asks what something is. Start your answer with "
+                  "the first sentence of ARTICLE 1, word for word, then say it "
+                  "again in your own words.")
     return ("TOOL RESULT for lookup_wikipedia(%r). The Text lines below are copied "
             "from the archive.\n\n%s\n\n"
             "%s the last question from those Text lines. Use only that text: do "
@@ -364,37 +390,24 @@ class Stack:
         return [os.path.splitext(os.path.basename(z))[0] for z in self.zims()]
 
     @staticmethod
-    def book_of(link):
-        """Book id of a kiwix link: /content/<book>/<page> -> <book>.
-
-        kiwix does not always use the ZIM file name as the book id: a file
-        called wikivoyage_en_all_nopic_2026-09.zim is served from /content/wv/.
-        The id that kiwix itself returned is the only safe one.
-        """
-        return link.split("/content/", 1)[-1].split("/", 1)[0]
-
-    @staticmethod
     def content_words(query):
         return [w for w in re.findall(r"[A-Za-z][A-Za-z0-9'-]+", query or "")
                 if w.lower() not in STOPWORDS and len(w) > 2]
 
     def _direct(self, word, tried):
-        """Return the article whose title is exactly this word.
-
-        The book id is asked of kiwix itself (see book_of), because the file
-        name and the book id differ on some packs; a path built from the file
-        name answers 404 and the drive looks empty. No article is better than
-        a search page shown as an article, so the title must match.
-        """
+        """Try <book>/<Word> in each book. Return the fullest copy found."""
         title = word[:1].upper() + word[1:]
-        want = re.sub(r"\s+", " ", title.strip()).lower()
-        for it in self._parse_items(self._search_xml(title, 5)):
-            if re.sub(r"\s+", " ", it["title"].strip()).lower() != want:
+        link_word = urllib.parse.quote(title.replace(" ", "_"))
+        best = None
+        for book in self.books():
+            link = "/content/%s/%s" % (book, link_word)
+            if link in tried:
                 continue
-            art = self.article(it["link"], it["title"])
-            if art:
-                return art
-        return None
+            tried.add(link)
+            art = self.article(link, title)
+            if art and (best is None or len(art["text"]) > len(best["text"])):
+                best = art
+        return best
 
     # -- article choice ---------------------------------------------------- #
     def _fetch_copies(self, link, title):
@@ -405,9 +418,7 @@ class Stack:
         Exchange) answers from that pack, instead of finding nothing at all.
         """
         rest = link.split("/content/", 1)[-1].split("/", 1)[-1]
-        books = [b for b in self.books() if "wikipedia_en" in b]
-        if not books:
-            books = [self.book_of(link)]
+        books = [b for b in self.books() if "wikipedia_en" in b] or self.books()
         best = None
         for book in books:
             art = self.article("/content/%s/%s" % (book, rest), title)
@@ -426,7 +437,10 @@ class Stack:
         low = title.lower()
         tw = words(title)
         head = art["text"][:1500].lower()
-        score = 10.0 * len(tw & asked) + 4.0 * len(asked & words(head))
+        head_hits = len(asked & words(head))
+        score = 10.0 * len(tw & asked) + 4.0 * head_hits
+        if asked and head_hits >= max(2, len(asked) - 1):
+            score += 10          # the opening lines cover the whole question
         if re.match(r"(list of|lists of|index of|outline of|timeline)", low):
             score -= 8
         if "may refer to" in head or "disambiguation" in head[:300]:
@@ -465,52 +479,68 @@ class Stack:
         """
         key = self.content_words(query)
         asked = set(w.lower() for w in key)
-        cands = {}
+        pool, order = {}, []
+        for pattern in dict.fromkeys(p for p in (query, " ".join(key),
+                                                 " ".join(reversed(key))) if p.strip()):
+            for it in self._parse_items(self._search_xml(pattern, 12)):
+                if it["link"] not in pool:
+                    pool[it["link"]] = it
+                    order.append(it)
 
-        def add(art, pos=20):
-            if not art:
+        def rank(it):
+            """How well the title fits the question. Kiwix order breaks ties."""
+            tw = words(it["title"])
+            low = it["title"].strip().lower()
+            score = 15.0 * len(tw & asked)
+            if low in asked:
+                score += 6
+            if not (tw & asked):
+                score -= 10
+            score -= 0.6 * max(0, len(tw) - 2)
+            if re.match(r"lists? of\b", low):
+                score -= 10
+            return score
+
+        order.sort(key=rank, reverse=True)
+        out, used_titles = [], set()
+
+        def take(it):
+            """Read every copy of the article and keep the fullest text."""
+            title = it["title"].strip().lower()
+            if title in used_titles:
                 return
-            t = art["title"].strip().lower()
-            if t not in cands or len(art["text"]) > len(cands[t]["text"]):
-                art["pos"] = pos
-                cands[t] = art
+            best = self._fetch_copies(it["link"], it["title"])
+            if best:
+                used_titles.add(title)
+                out.append(best)
 
-        names = self._names(query)
+        # A plain article for a word in the question ("Sky") is worth one slot
+        # when the search hits cover only one word of the question.
+        cover = max((len(words(it["title"]) & asked) for it in order[:5]), default=0)
+        reserve = 1 if (order and len(asked) >= 2 and cover < 2) else 0
 
-        # The search keeps its own order: for these questions it is usually
-        # right ("Nissan four-wheel steering" lists HICAS first). The content
-        # score only breaks ties and pushes lists and disambiguation pages down.
-        pool, seen = [], set()
-        for i, pattern in enumerate(dict.fromkeys(
-                p for p in (query, " ".join(key), " ".join(reversed(key))) if p.strip())):
-            pages = 20 if i == 0 else 10
-            for pos, it in enumerate(self._parse_items(self._search_xml(pattern, pages))):
-                if it["link"] in seen:
+        for it in order:
+            if len(out) >= limit - reserve:
+                break
+            take(it)
+
+        if reserve:
+            for w in reversed(key[:3]):
+                art = self._direct(w, used_titles)
+                if not art:
                     continue
-                seen.add(it["link"])
-                it["pos"] = pos if i == 0 else pos + 8
-                pool.append(it)
-        pool.sort(key=lambda it: it["pos"])
+                other = asked - {w.lower()}
+                if other and len(other & words(art["text"])) < min(2, len(other)):
+                    continue
+                used_titles.add(art["title"].strip().lower())
+                out.append(art)
+                break
 
-        for it in pool[:8]:
-            add(self._fetch_copies(it["link"], it["title"]), it["pos"])
-        for name in names[:1]:
-            add(self._direct(name, set()), 3)
-
-        def final_score(art):
-            return self._score(art, asked) - 1.2 * art.get("pos", 20)
-
-        ranked = sorted(cands.values(), key=final_score, reverse=True)
-        if not ranked or final_score(ranked[0]) < 6:
-            extra = " ".join(names[:1]) or " ".join(key[:2])
-            if extra.strip():
-                for pos, it in enumerate(self._parse_items(self._search_xml(extra, 8))[:4]):
-                    add(self._fetch_copies(it["link"], it["title"]), pos)
-                ranked = sorted(cands.values(), key=final_score, reverse=True)
-
-        if not ranked or final_score(ranked[0]) < 0:
-            return []          # only loosely related: refuse, do not guess
-        return ranked[:limit]
+        for it in order:
+            if len(out) >= limit:
+                break
+            take(it)
+        return out
 
     def _parse_items(self, xml):
         out = []
@@ -603,12 +633,16 @@ class Brain:
             sources = [{"title": f["title"], "url": f["url"]} for f in found]
             last_found = found
             self.had_sources[session_id] = True
-            block = evidence(found)
+            asked = set(w.lower() for w in self.stack.content_words(query))
+            block = evidence(found, asked=asked)
             kept = tool_result_text(query, evidence(found, first=HISTORY_ARTICLE_CHARS,
-                                                    rest=600))
+                                                    rest=600, asked=asked))
+            definition = bool(re.match(r"\s*(what|who)\s+(is|are|was|were)\b",
+                                       message, re.I))
             messages = messages + [
                 {"role": "assistant", "content": reply},
-                {"role": "user", "content": tool_result_text(query, block)},
+                {"role": "user", "content": tool_result_text(query, block,
+                                                              definition=definition)},
             ]
 
         if not answer.strip():
@@ -632,9 +666,10 @@ class Brain:
                 sources = [{"title": f["title"], "url": f["url"]} for f in found]
                 last_found = found
                 self.had_sources[session_id] = True
-                block = evidence(found)
+                asked = set(w.lower() for w in self.stack.content_words(message))
+                block = evidence(found, asked=asked)
                 kept = tool_result_text(message, evidence(found, first=HISTORY_ARTICLE_CHARS,
-                                                          rest=600))
+                                                          rest=600, asked=asked))
                 # Ask again with the article text alone. Continuing the
                 # conversation made the model reply with only its SOURCE line,
                 # because it had already answered in the previous turn.
